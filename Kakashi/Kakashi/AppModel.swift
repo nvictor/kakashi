@@ -2,12 +2,19 @@ import AppKit
 import Combine
 import WorkflowCore
 
+enum LibrarySection: Hashable {
+    case all, recent, favorites, collection(String)
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var catalog = Catalog()
     @Published private(set) var session = AppModel.savedSession() { didSet { saveSession() } }
-    @Published var query = "" { didSet { search() } }
-    @Published private(set) var results: [SearchResult] = []
+    @Published var query = "" { didSet { if !query.isEmpty { selectedWorkflowID = nil } } }
+    @Published var section: LibrarySection = .all
+    @Published private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
+    /// Workflow IDs, most recently opened or copied first.
+    @Published private(set) var recents = UserDefaults.standard.stringArray(forKey: "recents") ?? []
     @Published var selectedWorkflowID: String?
     @Published var selectedStepID: String?
     @Published var folder: URL?
@@ -17,19 +24,59 @@ final class AppModel: ObservableObject {
     @Published var copying = false
     @Published var copiedStepID: String?
     @Published var shortcutError: String?
-    @Published var quickDetail = false
     var showBrowser: (() -> Void)?
     var showSettings: (() -> Void)?
     var showExamplePicker: (() -> Void)?
-    var closePopover: (() -> Void)?
+    var closePanel: (() -> Void)?
     var checkForUpdates: (() -> Void)?
     private var access: URL?
     private var generation = 0
-    private var searchGeneration = 0
-    private var index = SearchIndex([])
+    @Published private var index = SearchIndex([])
     private let watcher = FolderWatcher()
     private var debounce: Task<Void, Never>?
     var workflow: Workflow? { catalog.workflows.first { $0.id == selectedWorkflowID } }
+    var collections: [String] {
+        Set(catalog.workflows.map(\.collection)).subtracting([""]).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+    /// Workflows in a library section, narrowed by a search. Recent keeps its own order until a search ranks it.
+    func workflows(in section: LibrarySection, matching query: String = "") -> [Workflow] {
+        let byID = Dictionary(catalog.workflows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let found = index.search(query).compactMap { byID[$0.workflowID] }
+        switch section {
+        case .all: return found
+        case .favorites: return found.filter { favorites.contains($0.id) }
+        case .collection(let name): return found.filter { $0.collection == name }
+        case .recent:
+            let trimmed = query.trimmingCharacters(in: .whitespaces)
+            return trimmed.isEmpty ? recents.compactMap { byID[$0] } : found.filter { recents.contains($0.id) }
+        }
+    }
+    /// Quick search lists recent workflows first when nothing is typed.
+    func quickList(_ query: String) -> [Workflow] {
+        let found = workflows(in: .all, matching: query)
+        guard query.trimmingCharacters(in: .whitespaces).isEmpty else { return found }
+        let recent = workflows(in: .recent)
+        return recent + found.filter { !recents.contains($0.id) }
+    }
+    func open(_ workflow: Workflow) {
+        selectedWorkflowID = workflow.id; selectedStepID = workflow.steps.first?.id; copiedStepID = nil
+        if updatedWorkflowID != workflow.id { updatedWorkflowID = nil }
+        touch(workflow.id)
+    }
+    func closeWorkflow() { selectedWorkflowID = nil; selectedStepID = nil; copiedStepID = nil }
+    func isFavorite(_ workflow: Workflow) -> Bool { favorites.contains(workflow.id) }
+    func toggleFavorite(_ workflow: Workflow) {
+        if favorites.contains(workflow.id) { favorites.remove(workflow.id) } else { favorites.insert(workflow.id) }
+        UserDefaults.standard.set(favorites.sorted(), forKey: "favorites")
+    }
+    private func touch(_ id: String) {
+        recents = Array(([id] + recents.filter { $0 != id }).prefix(24))
+        UserDefaults.standard.set(recents, forKey: "recents")
+    }
+    /// A one-step workflow whose inputs are all filled can be copied without opening it.
+    func canQuickCopy(_ workflow: Workflow) -> Bool {
+        workflow.steps.count == 1 && (try? rendered(workflow.steps[0], workflow: workflow).get()) != nil
+    }
     init() {
         watcher.changed = { [weak self] in
             Task { @MainActor in
@@ -71,7 +118,7 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(data, forKey: "workflowFolder")
     }
     func chooseFolder() {
-        closePopover?()
+        closePanel?()
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
         panel.prompt = "Choose Workflow Folder"; panel.message = "Kakashi reads .workflow.yaml and .workflow.yml files in this folder."
@@ -81,7 +128,7 @@ final class AppModel: ObservableObject {
             try persist(url)
             access?.stopAccessingSecurityScopedResource(); access = started ? url : nil
             folder = url; message = nil; catalog = Catalog(); session.reconcile([])
-            selectedWorkflowID = nil; selectedStepID = nil; index = SearchIndex([]); query = ""; results = []
+            selectedWorkflowID = nil; selectedStepID = nil; index = SearchIndex([]); query = ""; section = .all
             watcher.start(url.path); reload(); showBrowser?()
         } catch { if started { url.stopAccessingSecurityScopedResource() }; message = error.localizedDescription }
     }
@@ -100,25 +147,8 @@ final class AppModel: ObservableObject {
         if !next.ioFailure { session.reconcile(next.workflows) }
         if workflow == nil { selectedWorkflowID = nil; selectedStepID = nil }
         else if !workflow!.steps.contains(where: { $0.id == selectedStepID }) { selectedStepID = workflow!.steps.first?.id }
-        let workflows = next.workflows
-        let ticket = generation
-        Task {
-            let nextIndex = await Task.detached { SearchIndex(workflows) }.value
-            guard ticket == generation else { return }
-            index = nextIndex; search()
-        }
-    }
-    private func search() {
-        searchGeneration += 1; let ticket = searchGeneration; let index = index; let query = query
-        Task {
-            let found = await Task.detached { index.search(query) }.value
-            guard ticket == searchGeneration else { return }; results = found
-        }
-    }
-    func select(_ result: SearchResult) {
-        selectedWorkflowID = result.workflowID
-        selectedStepID = result.stepID ?? workflow?.steps.first?.id
-        copiedStepID = nil
+        if case .collection(let name) = section, !next.ioFailure, !next.workflows.contains(where: { $0.collection == name }) { section = .all }
+        index = SearchIndex(next.workflows)
     }
     func value(_ input: Input, workflow: Workflow) -> String { session.values[workflow.id]?[input.id] ?? input.defaultValue ?? "" }
     func set(_ value: String, input: Input, workflow: Workflow) { session.set(value, workflow: workflow.id, input: input.id); copiedStepID = nil }
@@ -141,7 +171,7 @@ final class AppModel: ObservableObject {
                 let text = try Template.render(currentStep, workflow: current, values: session.values[current.id] ?? [:])
                 let secret = Template.usesSecret(currentStep, workflow: current)
                 guard write(text, secret: secret) else { message = "Could not write to the clipboard."; return }
-                copiedStepID = current.id + ":" + currentStep.id
+                copiedStepID = current.id + ":" + currentStep.id; touch(current.id)
                 Task { try? await Task.sleep(for: .seconds(2)); if copiedStepID == current.id + ":" + currentStep.id { copiedStepID = nil } }
             } catch { message = String(describing: error) }
         }
@@ -157,25 +187,29 @@ final class AppModel: ObservableObject {
         Task { try? await Task.sleep(for: .seconds(60)); if pasteboard.changeCount == change { pasteboard.clearContents() } }
         return true
     }
-    struct Example: Identifiable { let url: URL; let title: String; let description: String; var id: URL { url } }
+    struct Example: Identifiable { let url: URL; let workflowID: String; let title: String; let description: String; var id: URL { url } }
     func bundledExamples() -> [Example] {
         let urls = Bundle.main.urls(forResourcesWithExtension: "yaml", subdirectory: nil) ?? []
         return urls.filter { $0.lastPathComponent.hasSuffix(".workflow.yaml") }.compactMap { url in
             guard let text = try? String(contentsOf: url, encoding: .utf8), let workflow = try? WorkflowParser.parse(text, source: url) else { return nil }
-            return Example(url: url, title: workflow.title, description: workflow.description)
+            return Example(url: url, workflowID: workflow.id, title: workflow.title, description: workflow.description)
         }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
     func installExamples(_ examples: [Example]) {
         guard let folder else { chooseFolder(); return }
         do {
             var count = 0
-            for source in examples.map(\.url) {
-                let destination = folder.appendingPathComponent(source.lastPathComponent)
+            // Examples land in their own subfolder, so they show up as a collection.
+            let directory = folder.appendingPathComponent("Examples", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for example in examples where !catalog.workflows.contains(where: { $0.id == example.workflowID }) {
+                let source = example.url
+                let destination = directory.appendingPathComponent(source.lastPathComponent)
                 if FileManager.default.fileExists(atPath: destination.path) { continue }
                 // copyItem fails if the destination appears concurrently; it never overwrites.
                 try FileManager.default.copyItem(at: source, to: destination); count += 1
             }
-            message = count == 0 ? "Selected examples are already in this folder. Existing files were kept." : "Added \(count) example \(count == 1 ? "workflow" : "workflows"). Existing files were kept."; reload()
+            message = count == 0 ? "Selected examples are already in this folder. Existing files were kept." : "Added \(count) example \(count == 1 ? "workflow" : "workflows") to the Examples collection. Existing files were kept."; reload()
         } catch { message = "Could not install examples: \(error.localizedDescription)" }
     }
 }

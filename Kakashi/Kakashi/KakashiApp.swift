@@ -15,8 +15,9 @@ struct KakashiApp: App {
                     Button("Settings…") { delegate.openSettings() }.keyboardShortcut(",")
                 }
                 CommandGroup(after: .newItem) {
-                    Button("Open Browser") { delegate.openBrowser() }.keyboardShortcut("b")
-                    Button("Show Quick Search") { delegate.toggle() }
+                    Button("Show Library") { delegate.openLibrary() }.keyboardShortcut("0")
+                    Button("Quick Search") { delegate.toggle() }
+                    Button("Reload Workflows") { delegate.model.reload() }.keyboardShortcut("r")
                 }
             }
     }
@@ -26,27 +27,18 @@ struct KakashiApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
     let updater = AppUpdater()
-    private var status: NSStatusItem!
-    private let popover = NSPopover()
-    private var browser: NSWindow?
+    private let panel = QuickPanel()
+    private var library: NSWindow?
     private var settings: NSWindow?
     private var examples: NSWindow?
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
-    private var escapeMonitor: Any?
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        status.button?.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Kakashi workflows")
-        status.button?.image?.isTemplate = true
-        status.button?.target = self; status.button?.action = #selector(toggle)
-        status.button?.toolTip = "Kakashi"
-        popover.behavior = .transient; popover.contentSize = NSSize(width: 490, height: 650)
-        model.showBrowser = { [weak self] in self?.openBrowser() }
+        model.showBrowser = { [weak self] in self?.openLibrary() }
         model.showSettings = { [weak self] in self?.openSettings() }
         model.showExamplePicker = { [weak self] in self?.openExamplePicker() }
-        model.closePopover = { [weak self] in self?.popover.performClose(nil) }
-        model.checkForUpdates = { [weak self] in self?.popover.performClose(nil); self?.updater.checkForUpdates() }
+        model.closePanel = { [weak self] in self?.panel.orderOut(nil) }
+        model.checkForUpdates = { [weak self] in self?.panel.orderOut(nil); self?.updater.checkForUpdates() }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, _, pointer in
             guard let pointer else { return OSStatus(eventNotHandledErr) }
@@ -54,43 +46,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &eventHandler)
         registerShortcut()
-        // Escape works even when no control in the popover has focus: back to search, then close.
-        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.keyCode == UInt16(kVK_Escape), self.popover.isShown else { return event }
-            if self.model.quickDetail {
-                self.popover.contentViewController?.view.window?.makeKey()
-                self.model.quickDetail = false
-            } else { self.popover.performClose(nil) }
-            return nil
-        }
-        if model.folder == nil { openBrowser() }
+        openLibrary()
     }
     func applicationDidBecomeActive(_ notification: Notification) { model.reload() }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { openBrowser(); return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { openLibrary(); return true }
+    // The quick search shortcut keeps working with the library window closed.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    @objc func toggle() {
-        if popover.isShown { popover.performClose(nil); return }
-        guard let button = status.button else { return }
-        // A new root gives focus on every opening while the shared model retains the query, selection, and detail view.
-        popover.contentViewController = NSHostingController(rootView: QuickView().environmentObject(model))
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+    /// Shows or hides quick search. Without a folder there is nothing to search, so the library opens instead.
+    func toggle() {
+        if panel.isVisible { panel.orderOut(nil); return }
+        guard model.folder != nil else { openLibrary(); return }
+        // A new root gives a focused, empty search field on every opening.
+        let view = QuickPanelView(openInLibrary: { [weak self] workflow in
+            guard let self else { return }
+            self.model.query = ""; self.model.open(workflow); self.openLibrary()
+        }, close: { [weak self] in self?.panel.orderOut(nil) })
+        let host = NSHostingView(rootView: view.environmentObject(model))
+        // The transparent title bar is not chrome here, so the content fills the whole panel.
+        host.safeAreaRegions = []
+        panel.contentView = host
+        panel.present()
     }
-    func openBrowser() {
-        popover.performClose(nil)
-        if browser == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-            window.contentViewController = NSHostingController(rootView: BrowserView().environmentObject(model))
+    func openLibrary() {
+        panel.orderOut(nil)
+        if library == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            window.contentViewController = NSHostingController(rootView: LibraryView().environmentObject(model))
             // The sidebar extends under a unified toolbar; the title and actions sit over the detail column.
             window.title = "Kakashi"; window.toolbarStyle = .unified
-            window.setContentSize(NSSize(width: 1040, height: 760))
-            window.isReleasedWhenClosed = false; window.center(); browser = window
+            window.setContentSize(NSSize(width: 1080, height: 760))
+            window.isReleasedWhenClosed = false; window.center(); window.setFrameAutosaveName("Library"); library = window
         }
-        NSApp.activate(ignoringOtherApps: true); browser?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true); library?.makeKeyAndOrderFront(nil)
     }
     func openSettings() {
-        popover.performClose(nil)
+        panel.orderOut(nil)
         if settings == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.title = "Kakashi Settings"
@@ -100,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true); settings?.makeKeyAndOrderFront(nil)
     }
     func openExamplePicker() {
-        popover.performClose(nil)
+        panel.orderOut(nil)
         guard model.folder != nil else { model.chooseFolder(); return }
         examples?.close()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 420), styleMask: [.titled, .closable], backing: .buffered, defer: false)

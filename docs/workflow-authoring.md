@@ -2,6 +2,20 @@
 
 Put one workflow in each UTF-8 `*.workflow.yaml` or `*.workflow.yml` file. Kakashi discovers files recursively, skipping hidden entries and symbolic links. Keep each file at or below 1 MiB.
 
+## Collections
+
+A top-level subfolder is a collection. Kakashi lists collections in the sidebar and gives each one a symbol based on its name. Files in the folder root belong to no collection. Deeper folders belong to their top-level folder.
+
+```text
+workflows/
+  Release/
+    tag-release.workflow.yaml
+  macOS/
+    dock-spacer.workflow.yaml
+```
+
+Moving a file to another folder changes its collection. Favorites, recents, and saved input values follow the workflow `id`, not the path.
+
 ## Write and validate a workflow
 
 1. Group commands around one task. A single command is a valid workflow.

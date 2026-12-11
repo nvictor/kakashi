@@ -9,6 +9,8 @@ public struct Workflow: Equatable, Sendable, Identifiable {
     public var steps: [Step]
     public var source: URL
     public var presets: [Preset] = []
+    /// Name of the top-level subfolder holding the file. Empty for files in the folder root.
+    public var collection: String = ""
 }
 /// A named set of input values that fills several inputs at once.
 public struct Preset: Codable, Equatable, Sendable, Identifiable {

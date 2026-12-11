@@ -29,7 +29,11 @@ public enum CatalogReader {
                 let data = try handle.read(upToCount: 1_048_577) ?? Data()
                 guard data.count <= 1_048_576 else { throw Diagnostic(file: url.path, code: "file-size", message: "Maximum file size is 1 MiB.") }
                 guard let text = String(data: data, encoding: .utf8) else { throw Diagnostic(file: url.path, code: "encoding", message: "Use UTF-8 encoding.") }
-                catalog.workflows.append(try WorkflowParser.parse(text, source: url))
+                var workflow = try WorkflowParser.parse(text, source: url)
+                // The enumerator's level is the file's depth, so the first relative component is the collection.
+                let parts = url.pathComponents
+                if enumerator.level > 1, parts.count >= enumerator.level { workflow.collection = parts[parts.count - enumerator.level] }
+                catalog.workflows.append(workflow)
             } catch let diagnostic as Diagnostic { catalog.diagnostics.append(diagnostic) }
             catch { catalog.ioFailure = true; catalog.diagnostics.append(Diagnostic(file: url.path, code: "io", message: error.localizedDescription)) }
         }
@@ -63,7 +67,7 @@ public struct SearchIndex: Sendable {
         for w in workflows {
             // Only workflows are listed, but step text still matches so a command finds its workflow.
             let stepText = w.steps.flatMap { [$0.title, $0.description, $0.command] }
-            let text = ([w.title, w.description] + w.tags + stepText).joined(separator: " ").lowercased()
+            let text = ([w.title, w.description, w.collection] + w.tags + stepText).joined(separator: " ").lowercased()
             entries.append(Entry(result: SearchResult(workflowID: w.id, title: w.title, subtitle: (["\(w.steps.count) step\(w.steps.count == 1 ? "" : "s")"] + (w.tags.isEmpty ? [] : [w.tags.joined(separator: ", ")])).joined(separator: " · ")), title: w.title.lowercased(), text: text))
         }
     }

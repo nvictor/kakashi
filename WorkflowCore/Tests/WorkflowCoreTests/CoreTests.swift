@@ -187,7 +187,13 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(CatalogReader.scan(root).workflows.first?.source.resolvingSymlinksInPath(), b.resolvingSymlinksInPath())
         try text.write(to: a, atomically: true, encoding: .utf8)
         XCTAssertTrue(CatalogReader.scan(root).workflows.isEmpty); XCTAssertEqual(CatalogReader.scan(root).diagnostics.count, 2)
-        try fm.removeItem(at: a); try fm.removeItem(at: b); XCTAssertTrue(CatalogReader.scan(root).workflows.isEmpty)
+        try fm.removeItem(at: a)
+        XCTAssertEqual(CatalogReader.scan(root).workflows.first?.collection, "")
+        let nested = root.appendingPathComponent("Release/apps"); try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fm.moveItem(at: b, to: nested.appendingPathComponent("b.workflow.yaml"))
+        XCTAssertEqual(CatalogReader.scan(root).workflows.first?.collection, "Release")
+        XCTAssertEqual(SearchIndex(CatalogReader.scan(root).workflows).search("release").count, 1)
+        try fm.removeItem(at: nested); XCTAssertTrue(CatalogReader.scan(root).workflows.isEmpty)
         XCTAssertTrue(CatalogReader.scan(root.appendingPathComponent("missing")).ioFailure)
     }
     func testSearch() throws {
